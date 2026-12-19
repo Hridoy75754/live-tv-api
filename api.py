@@ -10,9 +10,11 @@ import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query
+import httpx as _httpx
+
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 
 try:
     from curl_cffi import requests as cr
@@ -1008,7 +1010,10 @@ async def dashboard():
             const container = document.getElementById("playerContainer");
             container.style.display = "flex";
             document.getElementById("playerStatus").textContent = `Playing: ${stream.quality} ${stream.format}`;
-            player.src = stream.url;
+            const h = stream.headers || {};
+            player.src = stream.format === "MP4"
+                ? "/proxy?url=" + encodeURIComponent(stream.url) + "&referer=" + encodeURIComponent(h.Referer || "") + "&ua=" + encodeURIComponent(h["User-Agent"] || "Mozilla/5.0")
+                : stream.url;
             player.play().catch(() => {});
         }
 
@@ -1056,6 +1061,67 @@ def search_suggest(q: str = Query(..., min_length=1)):
             "subject_id": str(sub.get("subjectId") or item.get("subjectId"))
         })
     return {"suggestions": suggestions}
+
+PROXY_ALLOWED_SUFFIXES = ["hakunaymatata.com", "aoneroom.com", "inmoviebox.com"]
+PROXY_ALLOWED_SUFFIXES += [x.strip().lower() for x in os.environ.get("PROXY_ALLOW_EXTRA", "").split(",") if x.strip()]
+
+
+def _proxy_host_allowed(host: str) -> bool:
+    host = (host or "").lower()
+    return any(host == suf or host.endswith("." + suf) for suf in PROXY_ALLOWED_SUFFIXES)
+
+
+@app.get("/proxy")
+async def proxy_stream(
+    request: Request,
+    url: str = Query(...),
+    referer: str = Query("https://123moviesfree.club/"),
+    ua: str = Query("Mozilla/5.0"),
+):
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not _proxy_host_allowed(parts.hostname or ""):
+        raise HTTPException(status_code=400, detail="Host not allowed")
+
+    headers = {"User-Agent": ua, "Referer": referer}
+    ref_parts = urlsplit(referer)
+    if ref_parts.scheme and ref_parts.netloc:
+        headers["Origin"] = f"{ref_parts.scheme}://{ref_parts.netloc}"
+    if request.headers.get("range"):
+        headers["Range"] = request.headers["range"]
+
+    client = _httpx.AsyncClient(timeout=_httpx.Timeout(30.0, read=60.0), follow_redirects=False)
+    try:
+        upstream = await client.send(client.build_request("GET", url, headers=headers), stream=True)
+    except Exception as e:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"Upstream error: {e}")
+
+    if upstream.status_code >= 400:
+        code = upstream.status_code
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=code, detail="Upstream refused the request")
+
+    out_headers = {"Accept-Ranges": upstream.headers.get("accept-ranges", "bytes")}
+    for h in ("content-length", "content-range"):
+        if h in upstream.headers:
+            out_headers[h.title()] = upstream.headers[h]
+
+    async def body():
+        try:
+            async for chunk in upstream.aiter_raw():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        body(),
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type", "video/mp4"),
+        headers=out_headers,
+    )
+
 
 @app.get("/detail/{subject_id}")
 def get_detail(subject_id: str):
